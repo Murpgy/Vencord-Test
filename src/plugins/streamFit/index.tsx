@@ -38,9 +38,8 @@ interface CropState {
 
 const crops = new Map<HTMLVideoElement, CropState>();
 
-// What was last applied to a video, so repeated checks do not redo the same work but a rebuilt
-// chain does get its markers back
-const appliedSignatures = new WeakMap<HTMLVideoElement, string>();
+// The stage each video's markers belong to, so clearing one video never strips another's
+const appliedStages = new WeakMap<HTMLVideoElement, HTMLElement>();
 
 const settings = definePluginSettings({
     unlockAspect: {
@@ -59,19 +58,15 @@ const settings = definePluginSettings({
 const isStream = (video: HTMLVideoElement) =>
     video.srcObject instanceof MediaStream && video.videoWidth > 0;
 
-function forEachStream(fn: (video: HTMLVideoElement) => void) {
-    for (const video of document.querySelectorAll<HTMLVideoElement>("video")) {
-        if (isStream(video)) fn(video);
-    }
+function streamVideos() {
+    return Array.from(document.querySelectorAll<HTMLVideoElement>("video")).filter(isStream);
 }
 
-function findStreamVideo(): HTMLVideoElement | null {
+function findStreamVideo(videos = streamVideos()): HTMLVideoElement | null {
     let best: HTMLVideoElement | null = null;
     let bestArea = 0;
 
-    for (const video of document.querySelectorAll<HTMLVideoElement>("video")) {
-        if (!isStream(video)) continue;
-
+    for (const video of videos) {
         const rect = video.getBoundingClientRect();
         const area = rect.width * rect.height;
         if (area > bestArea) {
@@ -81,6 +76,12 @@ function findStreamVideo(): HTMLVideoElement | null {
     }
 
     return best;
+}
+
+function forEachStream(fn: (video: HTMLVideoElement, isMain: boolean) => void) {
+    const videos = streamVideos();
+    const main = findStreamVideo(videos);
+    for (const video of videos) fn(video, video === main);
 }
 
 // The element whose inline aspect-ratio pins the player to the stream's shape
@@ -99,19 +100,37 @@ function describe(el: Element | null) {
 }
 
 function clearFill(video: HTMLVideoElement) {
+    appliedStages.get(video)?.removeAttribute("data-vc-streamfit-stage");
+    appliedStages.delete(video);
+
     for (let el = video.parentElement, depth = 0; el && depth < 24; el = el.parentElement, depth++) {
         el.removeAttribute("data-vc-streamfit-open");
-        el.removeAttribute("data-vc-streamfit-stage");
     }
-
-    appliedSignatures.delete(video);
 }
 
-function applyFill(video: HTMLVideoElement) {
+function markersIntact(video: HTMLVideoElement, stage: HTMLElement) {
+    if (!stage.hasAttribute("data-vc-streamfit-stage")) return false;
+
+    for (let el = video.parentElement, depth = 0; el && depth < 24; el = el.parentElement, depth++) {
+        if (el === stage) return true;
+        if (!el.hasAttribute("data-vc-streamfit-open")) return false;
+    }
+
+    return false;
+}
+
+function applyFill(video: HTMLVideoElement, isMain = video === findStreamVideo()) {
     if (!settings.store.unlockAspect) {
         clearFill(video);
         return;
     }
+
+    // The minimap and camera tiles share ancestors with the call controls, so marking them puts
+    // overflow on the overlay the voice bar and its buttons are positioned in
+    if (!isMain) return;
+
+    const applied = appliedStages.get(video);
+    if (applied && applied.isConnected && markersIntact(video, applied)) return;
 
     const sizer = findSizer(video);
     if (!sizer) {
@@ -146,30 +165,19 @@ function applyFill(video: HTMLVideoElement) {
     }
 
     if (!stage) {
-        if (appliedSignatures.has(video)) {
-            appliedSignatures.delete(video);
+        if (appliedStages.has(video)) {
             logger.warn("No larger ancestor to clip at, the zoom stays inside the player:", chain.map(describe).join(" > "));
         }
         clearFill(video);
         return;
     }
 
-    // A re-render can replace the chain without changing the stage, so remember the whole shape
-    const signature = `${chain.length}:${Math.round(box.width)}x${Math.round(box.height)}:${describe(stage)}`;
-    const marked = stage.hasAttribute("data-vc-streamfit-stage")
-        && chain.every(el => el.hasAttribute("data-vc-streamfit-open"));
-
-    // A replaced element has the same shape but no attributes, so check both
-    if (marked && appliedSignatures.get(video) === signature) return;
-
-    const first = !appliedSignatures.has(video);
-
     clearFill(video);
     for (const el of chain) el.setAttribute("data-vc-streamfit-open", "");
     stage.setAttribute("data-vc-streamfit-stage", "");
-    appliedSignatures.set(video, signature);
+    appliedStages.set(video, stage);
 
-    if (first) logger.info("zoom can overflow the player:", chain.map(describe).join(" > "), "stage:", describe(stage));
+    logger.info("zoom can overflow the player:", chain.map(describe).join(" > "), "stage:", describe(stage));
 }
 
 // region detection
@@ -397,6 +405,16 @@ function onMediaEvent(event: Event) {
 let resizeTimer: ReturnType<typeof setTimeout> | undefined;
 let watchInterval: ReturnType<typeof setInterval> | undefined;
 
+// A stream tile that was closed leaves its crop behind; the map holds the video, so drop the ones
+// that left the document instead of keeping their streams and listeners alive
+function pruneCrops() {
+    for (const [video, state] of crops) {
+        if (video.isConnected) continue;
+        state.stopWatching?.();
+        crops.delete(video);
+    }
+}
+
 function onWindowResize() {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => forEachStream(applyFill), 250);
@@ -431,7 +449,9 @@ export default definePlugin({
         // Discord occasionally rebuilds the tile without another playing event; a cheap check
         // puts the markers back within a few seconds instead of leaving the zoom clipped wrong
         watchInterval = setInterval(() => {
-            if (settings.store.unlockAspect) forEachStream(applyFill);
+            if (!settings.store.unlockAspect) return;
+            pruneCrops();
+            forEachStream(applyFill);
         }, 3000);
 
         logger.info("started");
